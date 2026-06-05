@@ -1,17 +1,20 @@
-#include <uart_async_adapter.h>
-
 #include <zephyr/types.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/drivers/sensor.h>
+#include <zephyr/logging/log.h>
+
+#include <zephyr/sys/printk.h>
 
 #include <psa/crypto.h>
+#include <psa/crypto_extra.h>
 
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <soc.h>
+#include <uart_async_adapter.h>
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/uuid.h>
@@ -28,7 +31,15 @@
 #include <string.h>
 #include <math.h>
 
-#include <zephyr/logging/log.h>
+#ifdef CONFIG_BUILD_WITH_TFM
+#include <tfm_ns_interface.h>
+#endif
+
+#define APP_SUCCESS		(0)
+#define APP_ERROR		(-1)
+#define APP_SUCCESS_MESSAGE "Crypto success"
+#define APP_ERROR_MESSAGE "Crypto error"
+
 
 #define LOG_MODULE_NAME peripheral_uart
 LOG_MODULE_REGISTER(LOG_MODULE_NAME);
@@ -60,9 +71,203 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 #define ADS1115_ADDR 0x48
 #define MCP9808_ADDR 0x18
 
+/* Global variables/defines for AES-CBC-NO-PADDING*/
+#define NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE (64)
+#define NRF_CRYPTO_EXAMPLE_AES_BLOCK_SIZE (16)
+
+#define PRINT_HEX(p_label, p_text, len)\
+	({\
+		LOG_INF("---- %s (len: %u): ----", p_label, len);\
+		LOG_HEXDUMP_INF(p_text, len, "Content:");\
+		LOG_INF("---- %s end  ----", p_label);\
+	})
+
+uint8_t m_iv[NRF_CRYPTO_EXAMPLE_AES_BLOCK_SIZE];
+/* Below text is used as plaintext for encryption/decryption */
+uint8_t m_plain_text[NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE] = {
+	"Example string to demonstrate basic usage of AES CBC mode."
+};
+uint8_t m_encrypted_text[NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE];
+uint8_t m_decrypted_text[NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE];
+
+psa_key_id_t key_id;
+
+int crypto_init(void)
+{
+	psa_status_t status;
+
+	/* Initialize PSA Crypto */
+	status = psa_crypto_init();
+	if (status != PSA_SUCCESS)
+		return APP_ERROR;
+
+	return APP_SUCCESS;
+}
+
+int crypto_finish(void)
+{
+	psa_status_t status;
+
+	/* Destroy the key handle */
+	status = psa_destroy_key(key_id);
+	if (status != PSA_SUCCESS) {
+		LOG_INF("psa_destroy_key failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	return APP_SUCCESS;
+}
+
+int generate_key(void)
+{
+	psa_status_t status;
+
+	LOG_INF("Importing AES key...");
+
+	/* Configure the key attributes */
+	psa_key_attributes_t key_attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+	psa_set_key_usage_flags(&key_attributes, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+	psa_set_key_lifetime(&key_attributes, PSA_KEY_LIFETIME_VOLATILE);
+	psa_set_key_algorithm(&key_attributes, PSA_ALG_CBC_NO_PADDING);
+	psa_set_key_type(&key_attributes, PSA_KEY_TYPE_AES);
+	psa_set_key_bits(&key_attributes, 128);
+
+	uint8_t key[] = {
+    0x10, 0x22, 0x33, 0x44,
+    0x55, 0x66, 0x77, 0x88,
+    0x99, 0xAA, 0xBB, 0xCC,
+    0xDD, 0xEE, 0xFF, 0x00
+	};
+
+	//status = psa_generate_key(&key_attributes, &key_id);
+	status = psa_import_key(&key_attributes, &key, sizeof(key), &key_id);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_import_key failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* After the key handle is acquired the attributes are not needed */
+	psa_reset_key_attributes(&key_attributes);
+
+	LOG_INF("AES key import successfull!");
+
+	return APP_SUCCESS;
+}
+
+int encrypt_cbc_aes(void)
+{
+	uint32_t olen;
+	psa_status_t status;
+	psa_cipher_operation_t operation = PSA_CIPHER_OPERATION_INIT;
+
+	LOG_INF("Encrypting using the AES CBC mode...");
+
+	/* Setup the encryption operation */
+	status = psa_cipher_encrypt_setup(&operation, key_id, PSA_ALG_CBC_NO_PADDING);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_encrypt_setup failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Generate an IV */
+	status = psa_cipher_generate_iv(&operation, m_iv, sizeof(m_iv), &olen);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_generate_iv failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Perform the encryption */
+	status = psa_cipher_update(&operation, m_plain_text,
+				   sizeof(m_plain_text), m_encrypted_text,
+				   sizeof(m_encrypted_text), &olen);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_update failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Finalize the encryption */
+	status = psa_cipher_finish(&operation, m_encrypted_text + olen,
+				   sizeof(m_encrypted_text) - olen,
+				   &olen);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_finish failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	LOG_INF("Encryption successful!");
+	PRINT_HEX("IV", m_iv, sizeof(m_iv));
+	k_sleep(K_MSEC(2000));
+	PRINT_HEX("Plaintext", m_plain_text, sizeof(m_plain_text));
+	k_sleep(K_MSEC(2000));
+	PRINT_HEX("Encrypted text", m_encrypted_text, sizeof(m_encrypted_text));
+
+	/* Clean up cipher operation context */
+	psa_cipher_abort(&operation);
+
+	return APP_SUCCESS;
+}
+
+int decrypt_cbc_aes(void)
+{
+	uint32_t olen;
+	psa_status_t status;
+	psa_cipher_operation_t operation = PSA_CIPHER_OPERATION_INIT;
+
+	LOG_INF("Decrypting using the AES CBC mode...");
+
+	/* Setup the decryption operation */
+	status = psa_cipher_decrypt_setup(&operation, key_id, PSA_ALG_CBC_NO_PADDING);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_decrypt_setup failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Set the IV generated in encryption */
+	status = psa_cipher_set_iv(&operation, m_iv, sizeof(m_iv));
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_set_iv failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Perform the decryption */
+	status = psa_cipher_update(&operation, m_encrypted_text,
+				   sizeof(m_encrypted_text), m_decrypted_text,
+				   sizeof(m_decrypted_text), &olen);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_update failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	/* Finalize the decryption */
+	status = psa_cipher_finish(&operation, m_decrypted_text + olen,
+				   sizeof(m_decrypted_text) - olen,
+				   &olen);
+	if (status != PSA_SUCCESS) {
+		LOG_ERR("psa_cipher_finish failed! (Error: %d)", status);
+		return APP_ERROR;
+	}
+
+	PRINT_HEX("Decrypted text", m_decrypted_text, sizeof(m_decrypted_text));
+
+	/* Check the validity of the decryption */
+	if (memcmp(m_decrypted_text,
+				m_plain_text,
+				NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE) != 0){
+
+		LOG_ERR("Error: Decrypted text doesn't match the plaintext");
+		return APP_ERROR;
+	}
+
+	LOG_INF("Decryption successful!");
+
+	/*  Clean up cipher operation context */
+	psa_cipher_abort(&operation);
+
+	return APP_SUCCESS;
+}
 
 static const struct device *i2c_dev = DEVICE_DT_GET(I2C_NODE);
-
 /* ----------- ADS1115 (tension) ----------- */
 float read_ads1115(void)
 {
@@ -557,141 +762,87 @@ static struct bt_conn_auth_info_cb conn_auth_info_callbacks;
 #define AES_KEY_SIZE 16
 #define TEXT_SIZE    16
 
-static void print_hex(const char *label, const uint8_t *data, size_t len)
-{
-    LOG_INF("%s: ", label);
-
-    for (size_t i = 0; i < len; i++) {
-        LOG_INF("%02X ", data[i]);
-    }
-
-    LOG_INF("\n");
-}
-
 static void bt_receive_cb(struct bt_conn *conn, const uint8_t *const data,
               uint16_t len)
 {
+	int status;
 
-	psa_status_t status;
+	LOG_INF("Starting AES-CBC-NO-PADDING example...");
+	
+	for (size_t i = 0; i < 64; i++)
+	{
+		m_plain_text[i] = 0x00;
+	}
 
-    LOG_INF("\n=== Zephyr PSA Crypto AES Demo ===\n");
+	uint8_t dat[64] = {
+    	0x45, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x20,
+    	0x73, 0x74, 0x72, 0x69, 0x6e, 0x67, 0x20, 0x74,
+    	0x6f, 0x20, 0x64, 0x65, 0x6d, 0x6f, 0x6e, 0x73,
+    	0x74, 0x72, 0x61, 0x74, 0x65, 0x20, 0x62, 0x61,
+    	0x73, 0x69, 0x63, 0x20, 0x75, 0x73, 0x61, 0x67,
+    	0x65, 0x20, 0x6f, 0x66, 0x20, 0x41, 0x45, 0x53,
+    	0x20, 0x43, 0x42, 0x43, 0x20, 0x6d, 0x6f, 0x64,
+    	0x65, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+	};
+	for (size_t i = 0; i < 64; i++)
+	{
+		m_plain_text[i] = dat[i];
+	}
+	
+	status = crypto_init();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
 
-    /*
-     * Initialize PSA crypto
-     */
-    status = psa_crypto_init();
+	status = generate_key();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
 
-    if (status != PSA_SUCCESS) {
-        LOG_INF("psa_crypto_init failed!\n");
-        return -1;
-    }
+	status = encrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
 
-    /*
-     * AES-128 key
-     */
-    uint8_t key_data[AES_KEY_SIZE] = {
-        0x10, 0x22, 0x33, 0x44,
-        0x55, 0x66, 0x77, 0x88,
-        0x99, 0xAA, 0xBB, 0xCC,
-        0xDD, 0xEE, 0xFF, 0x00
-    };
+	status = decrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
 
-    /*
-     * 16-byte plaintext
-     */
-    uint8_t plaintext[TEXT_SIZE] = "HelloThingy52!";
-
-    uint8_t encrypted[32];
-    uint8_t decrypted[32];
-
-    size_t encrypted_len;
-    size_t decrypted_len;
-
-    psa_key_attributes_t attributes =
-        PSA_KEY_ATTRIBUTES_INIT;
-
-    psa_set_key_usage_flags(
-        &attributes,
-        PSA_KEY_USAGE_ENCRYPT |
-        PSA_KEY_USAGE_DECRYPT
-    );
-
-    psa_set_key_algorithm(
-        &attributes,
-        PSA_ALG_ECB_NO_PADDING
-    );
-
-    psa_set_key_type(
-        &attributes,
-        PSA_KEY_TYPE_AES
-    );
-
-    psa_set_key_bits(
-        &attributes,
-        128
-    );
-
-    psa_key_id_t key_id;
-
-    status = psa_import_key(
-        &attributes,
-        key_data,
-        sizeof(key_data),
-        &key_id
-    );
-
-    if (status != PSA_SUCCESS) {
-        LOG_INF("Key import failed!\n");
-        return -1;
-    }
-
-    status = psa_cipher_encrypt(
-        key_id,
-        PSA_ALG_ECB_NO_PADDING,
-        plaintext,
-        TEXT_SIZE,
-        encrypted,
-        sizeof(encrypted),
-        &encrypted_len
-    );
-
-    if (status != PSA_SUCCESS) {
-        LOG_INF("Encryption failed!\n");
-        return -1;
-    }
-
-    status = psa_cipher_decrypt(
-        key_id,
-        PSA_ALG_ECB_NO_PADDING,
-        encrypted,
-        encrypted_len,
-        decrypted,
-        sizeof(decrypted),
-        &decrypted_len
-    );
-
-    if (status != PSA_SUCCESS) {
-        LOG_INF("Decryption failed!\n");
-        return -1;
-    }
-
-    decrypted[decrypted_len] = '\0';
-
-    LOG_INF("Original Text : %s\n", plaintext);
-
-    LOG_INF("Encrypted", encrypted, encrypted_len);
-
-    LOG_INF("Decrypted Text: %s\n", decrypted);
-
-    psa_destroy_key(key_id);
-
+	status = crypto_finish();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	else{
+		LOG_INF(APP_SUCCESS_MESSAGE);
+	}
+	
+	int err;
 	char buf[100];
+
+//////////////////////////////////////////////////////////////////////////////////////////////
+    err = bt_nus_send(conn, &m_iv, (16));
+	if (err) {
+        LOG_WRN("bt_nus_send failed: %d", err);
+    } else {
+        LOG_INF("IV envoyée");
+    }
+	k_sleep(K_MSEC(1000));
+
+	err = bt_nus_send(conn, &m_encrypted_text, (NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE));
+	if (err) {
+        LOG_WRN("bt_nus_send failed: %d", err);
+    } else {
+        LOG_INF("Texte chiffré envoyée");
+    }
+
+	LOG_INF("//////////////////Taille strlen : %d", (NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE));
+	k_sleep(K_MSEC(2000));;
 
     LOG_INF("ADS1115 + MCP9808 test\n");
 
     if (!device_is_ready(i2c_dev)) {
-        LOG_INF("I2C not ready\n");
-        return 0;
+        LOG_ERR("I2C not ready\n");
     }
 	
     config_ads1115();
@@ -703,28 +854,130 @@ static void bt_receive_cb(struct bt_conn *conn, const uint8_t *const data,
 	LOG_INF("%s", buf);
 	k_msleep(SLEEP_TIME_MS);
 
-    int err;
     char addr[BT_ADDR_LE_STR_LEN] = {0};
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, ARRAY_SIZE(addr));
     LOG_INF("Received data from: %s", addr);
 	int reponse;
 	if (voltage <= 2.0){
-		reponse = 2;
+		reponse = 0x32;
 	} else{
-		reponse = 1;
+		reponse = 0x31;
 	}
 	
 	LOG_INF("Données à envoyer %.3f V & %.2f °C", voltage, temperature);
     LOG_INF("Recu via BLE ====> %.*s\n", len, data);
-    char response[] = {reponse, '\x00'};
-    err = bt_nus_send(conn, response, strlen(response));
-	char response2[] = {temperature, '\x00'};
-	err = bt_nus_send(conn, response2, strlen(response2));
 
-    if (err) {
+	//Luminosité
+	for (size_t i = 0; i < 64; i++)
+	{
+		m_plain_text[i] = 0x00;
+	}
+	m_plain_text[0] = reponse;
+
+	status = crypto_init();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = generate_key();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = encrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = decrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = crypto_finish();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	else{
+		LOG_INF(APP_SUCCESS_MESSAGE);
+	}
+
+	err = bt_nus_send(conn, &m_iv, (16));
+	if (err) {
         LOG_WRN("bt_nus_send failed: %d", err);
     } else {
-        LOG_INF("Réponse envoyée !");
+        LOG_INF("IV envoyée");
+    }
+	k_sleep(K_MSEC(1000));
+
+	err = bt_nus_send(conn, &m_encrypted_text, (NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE));
+	if (err) {
+        LOG_WRN("bt_nus_send failed: %d", err);
+    } else {
+        LOG_INF("Texte chiffré envoyée");
+    }
+
+	//Température
+	int temp_I=(int)(temperature*100);
+	LOG_INF("Val temp_I : %d", temp_I);
+	uint8_t maTrame[3]={0xDE,0xAD,0};
+
+	//maTrame[0]=((uint8_t)(temp_I>>8 )) & 0xFF;
+	//maTrame[1]=((uint8_t)(temp_I )) & 0xFF;
+	PRINT_HEX("maTrame0", maTrame[0], sizeof(maTrame[0]));
+	PRINT_HEX("maTrame1", maTrame[1], sizeof(maTrame[1]));
+
+	for (size_t i = 0; i < 64; i++)
+	{
+		m_plain_text[i] = 0x00;
+	}
+
+	char arr[16];
+
+    sprintf(arr, "%d", temp_I);
+
+    for (int i = 0; arr[i] != '\0'; i++) {
+        printf("0x%02X ", (unsigned char)arr[i]);
+    }
+
+	for (size_t i = 0; i < sizeof(arr); i++)
+	{
+		m_plain_text[i] = arr[i];
+	}
+
+	status = crypto_init();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = generate_key();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = encrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = decrypt_cbc_aes();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	status = crypto_finish();
+	if (status != APP_SUCCESS) {
+		LOG_ERR(APP_ERROR_MESSAGE);
+	}
+	else{
+		LOG_INF(APP_SUCCESS_MESSAGE);
+	}
+
+	err = bt_nus_send(conn, &m_iv, (16));
+	if (err) {
+        LOG_WRN("bt_nus_send failed: %d", err);
+    } else {
+        LOG_INF("IV envoyée");
+    }
+	k_sleep(K_MSEC(1000));
+
+	err = bt_nus_send(conn, &m_encrypted_text, (NRF_CRYPTO_EXAMPLE_AES_MAX_TEXT_SIZE));
+	if (err) {
+        LOG_WRN("bt_nus_send failed: %d", err);
+    } else {
+        LOG_INF("Texte chiffré envoyée");
     }
 
 	LOG_INF("Received data from: %s", addr);
